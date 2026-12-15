@@ -35,6 +35,16 @@
   .body td,.body th{border-bottom:1px solid var(--border);padding:6px 8px;text-align:left;font-size:13px}
   .note{color:var(--warn);font-size:12px}
   .hidden{display:none}
+  .chart{margin:6px 0 14px}
+  .chart h3{font-size:14px;margin:14px 0 8px}
+  .bar-row{display:grid;grid-template-columns:minmax(90px,170px) 1fr 76px;gap:10px;align-items:center;margin:5px 0;font-size:13px}
+  .bar-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bar-track{background:var(--bg);border:1px solid var(--border);border-radius:99px;height:14px;overflow:hidden}
+  .bar-fill{height:100%;border-radius:99px;background:var(--blue)}
+  .bar-fill.red{background:var(--bad)} .bar-fill.green{background:var(--accent)} .bar-fill.amber{background:var(--warn)}
+  .bar-val{text-align:right;color:var(--muted)}
+  .export-row{display:flex;gap:10px;flex-wrap:wrap}
+  .export-row button{margin-top:4px}
 </style>
 </head>
 <body>
@@ -64,7 +74,20 @@
 
   <div id="result" class="hidden">
     <div class="kpis" id="kpis"></div>
+    <div class="panel" id="chartsPanel">
+      <strong>團隊紀律圖表</strong>
+      <div id="charts"></div>
+    </div>
     <div id="cards"></div>
+    <div class="panel">
+      <strong>匯出檢討報告</strong>
+      <div class="sub" style="margin:6px 0 10px">純文字版，方便貼去 Discord／微信俾團員睇。</div>
+      <div class="export-row">
+        <button class="ghost" id="copyReport">複製文字報告</button>
+        <button class="ghost" id="downloadReport">下載 .txt 報告</button>
+      </div>
+      <div id="exportState" class="sub" style="margin:8px 0 0"></div>
+    </div>
   </div>
 </div>
 
@@ -76,7 +99,8 @@ const API_URL = "https://www.warcraftlogs.com/api/v2/user";
 
 // ---------- PKCE 登入（唔使 secret） ----------
 const AUTHORIZE_URL = "https://www.warcraftlogs.com/oauth/authorize";
-$("clientId").value = localStorage.getItem("wcl_client_id") || "";
+const storedClientId = localStorage.getItem("wcl_client_id");
+if (storedClientId) $("clientId").value = storedClientId;
 function redirectUri(){ return location.origin + location.pathname; }
 function b64url(buf){
   return btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -257,15 +281,23 @@ $("run").onclick = async () => {
     if (!fights.length) throw new Error("呢份 report 無符合嘅 boss 戰鬥。");
     const fightIDs = fights.map(f => f.id);
 
-    setStatus("攞緊死亡同承傷數據（" + fights.length + " 把）…");
+    setStatus("攞緊死亡、承傷同個人表現數據（" + fights.length + " 把）…");
     const [deathsData, takenData] = await Promise.all([
       gql(Q_TABLE, { code, fightIDs, dataType: "Deaths" }),
       gql(Q_TABLE, { code, fightIDs, dataType: "DamageTaken" })
     ]);
+    // 個人表現係附加功能：攞唔到都唔好令成個分析失敗
+    const optional = await Promise.allSettled([
+      gql(Q_TABLE, { code, fightIDs, dataType: "DamageDone" }),
+      gql(Q_TABLE, { code, fightIDs, dataType: "Healing" })
+    ]);
+    const tableOf = r => r.status === "fulfilled"
+      ? r.value.reportData.report.table : null;
 
     render(report, fights,
       deathsData.reportData.report.table,
-      takenData.reportData.report.table);
+      takenData.reportData.report.table,
+      tableOf(optional[0]), tableOf(optional[1]));
     setStatus("分析完成：" + report.title);
   } catch (e) {
     setStatus(e.message, true);
@@ -274,8 +306,47 @@ $("run").onclick = async () => {
   }
 };
 
+// ---------- 圖表與匯出 ----------
+let lastReportText = "";
+function barChart(title, rows, colour){
+  if (!rows.length) return "<h3>" + esc(title) + "</h3><p>無數據。</p>";
+  const max = Math.max(...rows.map(r => r[1])) || 1;
+  return "<h3>" + esc(title) + "</h3><div class=\"chart\">" + rows.map(([name, val, label]) =>
+    `<div class="bar-row"><div class="bar-name" title="${esc(name)}">${esc(name)}</div>` +
+    `<div class="bar-track"><div class="bar-fill ${colour}" style="width:${Math.max(2, val / max * 100).toFixed(1)}%"></div></div>` +
+    `<div class="bar-val">${esc(label)}</div></div>`).join("") + "</div>";
+}
+$("copyReport").onclick = async () => {
+  if (!lastReportText) return;
+  try {
+    await navigator.clipboard.writeText(lastReportText);
+    $("exportState").textContent = "已複製，可以貼去 Discord／微信。";
+  } catch (e) {
+    $("exportState").textContent = "複製失敗，請改用下載 .txt。";
+  }
+};
+$("downloadReport").onclick = () => {
+  if (!lastReportText) return;
+  const url = URL.createObjectURL(new Blob([lastReportText], { type: "text/plain;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = "wow-logs-report.txt"; a.click();
+  URL.revokeObjectURL(url);
+  $("exportState").textContent = "已下載 wow-logs-report.txt。";
+};
+function entriesOf(table){
+  return (table && table.data && table.data.entries) || [];
+}
+function sumByName(table){
+  const map = new Map();
+  for (const e of entriesOf(table)) {
+    const n = e.name || "未知";
+    map.set(n, (map.get(n) || 0) + (e.total || 0));
+  }
+  return map;
+}
+
 // ---------- 分析與呈現 ----------
-function render(report, fights, deathsTable, takenTable){
+function render(report, fights, deathsTable, takenTable, damageTable, healingTable){
   const kills = fights.filter(f => f.kill);
   const longest = fights.reduce((a, b) =>
     (b.endTime - b.startTime) > (a.endTime - a.startTime) ? b : a);
@@ -301,8 +372,54 @@ function render(report, fights, deathsTable, takenTable){
   const fmtNum = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
     : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : String(Math.round(n));
 
+  // 多 boss 分組（A）：每隻 boss 把數／擊殺／最好進度
+  const byBoss = new Map();
+  for (const f of fights) {
+    if (!byBoss.has(f.name)) byBoss.set(f.name, []);
+    byBoss.get(f.name).push(f);
+  }
+  const bossRows = [...byBoss.entries()].map(([name, fs]) => {
+    const best = fs.reduce((a, b) => (b.bossPercentage ?? 100) < (a.bossPercentage ?? 100) ? b : a);
+    const ks = fs.filter(f => f.kill).length;
+    return [name, fs.length + " 把", ks ? "擊殺 " + ks + " 次" : "最好王剩 " + (best.bossPercentage ?? "?") + "%"];
+  });
+  const hasUlatek = byBoss.has(M8_RULES.boss);
+
+  // 個人表現（B）：總傷害／治療 ÷ 所選把數總時長，約略 DPS／HPS
+  const totalSeconds = fights.reduce((s, f) => s + (f.endTime - f.startTime) / 1000, 0) || 1;
+  const damageBy = sumByName(damageTable), healingBy = sumByName(healingTable);
+  const perSecond = map => topN(map, 10).map(([n, c]) => [n, c / totalSeconds, fmtNum(c / totalSeconds) + "/s"]);
+
+  // 團隊紀律圖表（C）
+  $("charts").innerHTML =
+    barChart("死亡次數（玩家）", topN(deathCount, 10).map(([n, c]) => [n, c, c + " 次"]), "red") +
+    barChart("承傷最高技能", topN(abilityTaken, 10).map(([n, c]) => [n, c, fmtNum(c)]), "amber") +
+    barChart("每把時長", fights.map(f => ["第 " + f.id + " 把 " + f.name,
+      (f.endTime - f.startTime) / 1000, fmtTime(f.endTime - f.startTime)]), "") +
+    (damageBy.size ? barChart("個人傷害（約略 DPS）", perSecond(damageBy), "green") : "") +
+    (healingBy.size ? barChart("個人治療（約略 HPS）", perSecond(healingBy), "") : "");
+
+  // 匯出文字報告（D）
+  const lines = [
+    "WoW Logs 檢討報告：" + report.title,
+    "Boss：" + bossRows.map(r => r.join(" ")).join("；"),
+    "總把數：" + fights.length + " 把，最久 " + fmtTime(longest.endTime - longest.startTime) +
+      "，最好進度：" + (kills.length ? "已擊殺" : "王剩 " + (bestPct.bossPercentage ?? "?") + "%"),
+    "",
+    "死亡最多：" + (topN(deathCount, 5).map(([n, c]) => n + " " + c + "次").join("、") || "無"),
+    "承傷最高技能：" + (topN(abilityTaken, 5).map(([n, c]) => n + " " + fmtNum(c)).join("、") || "無"),
+    "個人傷害前五（約略 DPS）：" + (perSecond(damageBy).slice(0, 5).map(r => r[0] + " " + r[2]).join("、") || "無數據"),
+    "個人治療前五（約略 HPS）：" + (perSecond(healingBy).slice(0, 5).map(r => r[0] + " " + r[2]).join("、") || "無數據"),
+    "",
+    "每把：" + fights.map(f => "第" + f.id + "把 " + f.name + " " + fmtTime(f.endTime - f.startTime) +
+      " " + (f.kill ? "擊殺" : "王剩" + (f.bossPercentage ?? "?") + "%")).join("；"),
+    "",
+    "※ 機制歸類按已校準技能 ID 推斷，請對照 Warcraft Logs 原頁驗證。"
+  ];
+  lastReportText = lines.join("\n");
+
   $("kpis").innerHTML = [
-    ["Boss", bossName, ""],
+    ["Boss", byBoss.size > 1 ? byBoss.size + " 隻 boss" : bossName, ""],
     ["總把數", fights.length + " 把", "blue"],
     ["最久一把", fmtTime(longest.endTime - longest.startTime), "amber"],
     ["最好進度", kills.length ? "已擊殺" :
@@ -343,17 +460,31 @@ function render(report, fights, deathsTable, takenTable){
     fmtTime(bestPct.endTime - bestPct.startTime) + "）。" +
     (kills.length ? "已完成擊殺。" : "距離擊殺仲差 " + (bestPct.bossPercentage ?? "?") + "% 血量。") + "</p>");
 
-  card("M8 專屬：開場分傷人數夠嗎？",
+  card("每隻 boss 打成點？",
+    bossRows.map(r => r[0] + " " + r[1]).join("；"),
+    tableHtml(bossRows, ["Boss", "把數", "進度"]) +
+    (hasUlatek ? "<p>偵測到 Ula'tek，已啟用下面 M8 專屬卡。</p>"
+               : "<p>今次無 Ula'tek，M8 專屬卡唔顯示；其他 boss 專屬規則逐隻加。</p>"));
+
+  card("個人表現點？（傷害／治療）",
+    damageBy.size ? "傷害最高：" + topN(damageBy, 1)[0][0] : "無個人傷害數據",
+    (damageBy.size
+      ? tableHtml(perSecond(damageBy).map(r => [r[0], r[2]]), ["玩家", "約略 DPS"]) : "<p>攞唔到傷害數據。</p>") +
+    (healingBy.size
+      ? tableHtml(perSecond(healingBy).map(r => [r[0], r[2]]), ["玩家", "約略 HPS"]) : "") +
+    '<p class="note">※ 約略值＝總量÷所選把數總時長，未扣死亡／離場時間，唔同 Warcraft Logs 官方 DPS。</p>');
+
+  if (hasUlatek) card("M8 專屬：開場分傷人數夠嗎？",
     "已校準技能 ID，目標至少 " + M8_RULES.soak.target + " 人",
     "<p>分傷技能 " + esc(M8_RULES.soak.label) + "（施放 ID " + M8_RULES.soak.castIDs.join(", ") +
     "；承傷 ID " + M8_RULES.soak.damageIDs.join(", ") + "）。逐把入圈人數判定需要事件級數據，下一版接 events 查詢後自動計算；而家先顯示校準 ID 供核對。</p>" + calib);
 
-  card("M8 專屬：第二輪搬蛋交齊了嗎？",
+  if (hasUlatek) card("M8 專屬：第二輪搬蛋交齊了嗎？",
     "已校準技能 ID，目標八顆都要交",
     "<p>搬蛋相關：" + esc(M8_RULES.eggs.label) + "（施放 ID " + M8_RULES.eggs.castIDs.join(", ") +
     "；debuff ID " + M8_RULES.eggs.debuffIDs.join(", ") + "）。逐把交蛋判定需要事件級數據，下一版接 events 後自動計算。</p>" + calib);
 
-  card("M8 專屬：P2 拉線速度如何？",
+  if (hasUlatek) card("M8 專屬：P2 拉線速度如何？",
     "已校準技能 ID，目標 1 秒內拉完",
     "<p>拉線相關：" + esc(M8_RULES.beam.label) + "（施放 ID " + M8_RULES.beam.castIDs.join(", ") +
     "；承傷 ID " + M8_RULES.beam.damageIDs.join(", ") + "）。拉線耗時量度需要事件級數據，下一版接 events 後自動計算。</p>" + calib);
