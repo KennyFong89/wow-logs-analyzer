@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WoW Logs 戰鬥分析</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--card2:#1c2330;--text:#e6edf3;--muted:#8b949e;--accent:#3fb950;--warn:#d29922;--bad:#f85149;--blue:#58a6ff;--border:#30363d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif}
+  .wrap{max-width:860px;margin:0 auto;padding:20px 16px 60px}
+  h1{font-size:24px;margin:8px 0 4px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:20px}
+  .panel{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px}
+  label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  input{width:100%;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:10px 12px;font-size:14px}
+  button{background:var(--accent);color:#04160a;border:0;border-radius:8px;padding:11px 22px;font-size:15px;font-weight:700;cursor:pointer;margin-top:14px}
+  button:disabled{opacity:.5;cursor:wait}
+  .ghost{background:transparent;color:var(--muted);border:1px solid var(--border);font-weight:400;padding:8px 14px;font-size:13px}
+  #status{font-size:13px;color:var(--muted);margin-top:10px;white-space:pre-wrap}
+  #status.err{color:var(--bad)}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+  .kpi{background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:14px}
+  .kpi .t{font-size:12px;color:var(--muted)}
+  .kpi .v{font-size:20px;font-weight:700;margin-top:4px}
+  .kpi .v.green{color:var(--accent)} .kpi .v.amber{color:var(--warn)} .kpi .v.blue{color:var(--blue)}
+  details{background:var(--card);border:1px solid var(--border);border-radius:12px;margin-bottom:10px;overflow:hidden}
+  summary{cursor:pointer;padding:14px 16px;list-style:none}
+  summary::-webkit-details-marker{display:none}
+  summary .no{color:var(--muted);font-size:12px;margin-right:10px}
+  summary .q{font-weight:600}
+  summary .a{display:block;color:var(--muted);font-size:13px;margin:4px 0 0 30px}
+  .body{padding:0 16px 16px 46px;font-size:14px;line-height:1.7;color:#c9d1d9}
+  .body table{border-collapse:collapse;width:100%;margin:8px 0}
+  .body td,.body th{border-bottom:1px solid var(--border);padding:6px 8px;text-align:left;font-size:13px}
+  .note{color:var(--warn);font-size:12px}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>WoW Logs 戰鬥分析</h1>
+  <div class="sub">貼上公開 Warcraft Logs report 網址，生成開荒檢討卡。用你自己的 Warcraft Logs 帳戶授權登入，唔使 secret。</div>
+
+  <div class="panel" id="credPanel">
+    <strong>Warcraft Logs 登入（PKCE，唔使 secret）</strong>
+    <label>Client ID（公開資料，可放心填）</label>
+    <input id="clientId" autocomplete="off" value="01a2798d-3722-72df-bb8d-f75a95e9595e">
+    <button class="ghost" id="loginBtn">用 Warcraft Logs 帳戶登入授權</button>
+    <button class="ghost" id="logoutBtn">登出</button>
+    <div id="loginState" class="sub" style="margin:8px 0 0"></div>
+  </div>
+
+  <div class="panel">
+    <strong>分析 Report</strong>
+    <label>Report 網址或代碼</label>
+    <input id="reportUrl" placeholder="https://www.warcraftlogs.com/reports/xxxxxxxx">
+    <label>只分析指定把數（可留空＝全部；例如 6 或 1,2,3）</label>
+    <input id="fightIds" placeholder="留空分析全部">
+    <br>
+    <button id="run">開始分析</button>
+    <div id="status"></div>
+  </div>
+
+  <div id="result" class="hidden">
+    <div class="kpis" id="kpis"></div>
+    <div id="cards"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const TOKEN_URL = "https://www.warcraftlogs.com/oauth/token";
+const API_URL = "https://www.warcraftlogs.com/api/v2/user";
+
+// ---------- PKCE 登入（唔使 secret） ----------
+const AUTHORIZE_URL = "https://www.warcraftlogs.com/oauth/authorize";
+$("clientId").value = localStorage.getItem("wcl_client_id") || "";
+function redirectUri(){ return location.origin + location.pathname; }
+function b64url(buf){
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+}
+async function sha256(text){
+  return crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+}
+$("loginBtn").onclick = async () => {
+  const id = $("clientId").value.trim();
+  if (!id) { setStatus("請先填 Client ID。", true); return; }
+  localStorage.setItem("wcl_client_id", id);
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)).buffer);
+  sessionStorage.setItem("wcl_verifier", verifier);
+  const challenge = b64url(await sha256(verifier));
+  const params = new URLSearchParams({
+    client_id: id,
+    redirect_uri: redirectUri(),
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256"
+  });
+  location.href = AUTHORIZE_URL + "?" + params.toString();
+};
+$("logoutBtn").onclick = () => {
+  sessionStorage.removeItem("wcl_token");
+  sessionStorage.removeItem("wcl_token_expiry");
+  updateLoginState(); setStatus("已登出。");
+};
+function updateLoginState(){
+  const t = sessionStorage.getItem("wcl_token");
+  const exp = Number(sessionStorage.getItem("wcl_token_expiry") || 0);
+  $("loginState").textContent = (t && Date.now() < exp)
+    ? "狀態：已登入授權，可以分析。"
+    : "狀態：未登入。分析前請先登入授權。";
+}
+async function handleAuthCallback(){
+  const params = new URLSearchParams(location.search);
+  const code = params.get("code");
+  if (!code) { updateLoginState(); return; }
+  const verifier = sessionStorage.getItem("wcl_verifier");
+  const id = localStorage.getItem("wcl_client_id") || "";
+  try {
+    const res = await fetch(TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: id,
+        code: code,
+        redirect_uri: redirectUri(),
+        code_verifier: verifier || ""
+      }).toString()
+    });
+    if (!res.ok) throw new Error("換 token 失敗（HTTP " + res.status + "），請檢查 redirect URI 設定係咪同本頁網址完全一致。");
+    const data = await res.json();
+    sessionStorage.setItem("wcl_token", data.access_token);
+    sessionStorage.setItem("wcl_token_expiry", String(Date.now() + (data.expires_in - 60) * 1000));
+    setStatus("登入成功，可以開始分析。");
+  } catch (e) {
+    setStatus(e.message, true);
+  }
+  history.replaceState({}, "", location.pathname);
+  updateLoginState();
+}
+function setStatus(msg, isErr){
+  const s = $("status");
+  s.textContent = msg;
+  s.className = isErr ? "err" : "";
+}
+async function getToken(){
+  await handleAuthCallbackOnce;
+  const t = sessionStorage.getItem("wcl_token");
+  const exp = Number(sessionStorage.getItem("wcl_token_expiry") || 0);
+  if (t && Date.now() < exp) return t;
+  throw new Error("未登入或者授權已過期，請先撳「用 Warcraft Logs 帳戶登入授權」。");
+}
+const handleAuthCallbackOnce = handleAuthCallback();
+
+async function gql(query, variables){
+  const token = await getToken();
+  const res = await fetch(API_URL, {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ query, variables })
+  });
+  if (!res.ok) throw new Error("API 請求失敗（HTTP " + res.status + "）。");
+  const data = await res.json();
+  if (data.errors) throw new Error("API 錯誤：" + data.errors.map(e => e.message).join("；"));
+  return data.data;
+}
+
+function parseReportCode(input){
+  input = input.trim();
+  const m = input.match(/reports\/([A-Za-z0-9]+)/);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9]{8,}$/.test(input)) return input;
+  throw new Error("認唔到 report 網址，請貼完整 Warcraft Logs report 連結。");
+}
+
+// ---------- 查詢 ----------
+const Q_REPORT = `
+query($code:String!){
+  reportData{
+    report(code:$code){
+      title
+      startTime
+      endTime
+      fights{
+        id name encounterID difficulty kill bossPercentage
+        startTime endTime fightPercentage lastPhase
+      }
+      masterData{ actors{ id name type subType } abilities{ gameID name } }
+    }
+  }
+}`;
+
+const Q_TABLE = `
+query($code:String!, $fightIDs:[Int]!, $dataType:TableDataType!){
+  reportData{
+    report(code:$code){
+      table(dataType:$dataType, fightIDs:$fightIDs)
+    }
+  }
+}`;
+
+// ---------- 工具 ----------
+const fmtTime = ms => {
+  const s = Math.round(ms / 1000);
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+};
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function topN(map, n){
+  return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n);
+}
+function tableHtml(rows, head){
+  if (!rows.length) return "<p>無數據。</p>";
+  return "<table><tr>" + head.map(h => "<th>" + esc(h) + "</th>").join("") + "</tr>" +
+    rows.map(r => "<tr>" + r.map(c => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") +
+    "</table>";
+}
+
+// ---------- 主流程 ----------
+$("run").onclick = async () => {
+  const btn = $("run");
+  btn.disabled = true;
+  $("result").classList.add("hidden");
+  try {
+    const code = parseReportCode($("reportUrl").value);
+    setStatus("攞緊 report 資料…");
+    const data = await gql(Q_REPORT, { code });
+    const report = data.reportData.report;
+    if (!report) throw new Error("搵唔到呢份 report（可能係私人 report，公開 API 睇唔到）。");
+
+    let fights = (report.fights || []).filter(f => f.encounterID > 0);
+    const wanted = $("fightIds").value.trim();
+    if (wanted) {
+      const ids = wanted.split(/[,\s]+/).map(Number).filter(Boolean);
+      fights = fights.filter(f => ids.includes(f.id));
+    }
+    if (!fights.length) throw new Error("呢份 report 無符合嘅 boss 戰鬥。");
+    const fightIDs = fights.map(f => f.id);
+
+    setStatus("攞緊死亡同承傷數據（" + fights.length + " 把）…");
+    const [deathsData, takenData] = await Promise.all([
+      gql(Q_TABLE, { code, fightIDs, dataType: "Deaths" }),
+      gql(Q_TABLE, { code, fightIDs, dataType: "DamageTaken" })
+    ]);
+
+    render(report, fights,
+      deathsData.reportData.report.table,
+      takenData.reportData.report.table);
+    setStatus("分析完成：" + report.title);
+  } catch (e) {
+    setStatus(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// ---------- 分析與呈現 ----------
+function render(report, fights, deathsTable, takenTable){
+  const kills = fights.filter(f => f.kill);
+  const longest = fights.reduce((a, b) =>
+    (b.endTime - b.startTime) > (a.endTime - a.startTime) ? b : a);
+  const bestPct = fights.reduce((a, b) =>
+    (b.bossPercentage ?? 100) < (a.bossPercentage ?? 100) ? b : a);
+  const bossName = fights[fights.length - 1].name;
+
+  // 死亡統計：table.data.entries 每項含 name / total / events（視 API 回傳）
+  const deathEntries = (deathsTable && deathsTable.data && deathsTable.data.entries) || [];
+  const deathCount = new Map(), firstDeath = new Map();
+  for (const e of deathEntries) {
+    const n = e.name || "未知";
+    deathCount.set(n, (deathCount.get(n) || 0) + (e.total || 1));
+  }
+
+  // 承傷統計：按技能彙總
+  const takenEntries = (takenTable && takenTable.data && takenTable.data.entries) || [];
+  const abilityTaken = new Map();
+  for (const e of takenEntries) {
+    const n = e.name || "未知技能";
+    abilityTaken.set(n, (abilityTaken.get(n) || 0) + (e.total || 0));
+  }
+  const fmtNum = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
+    : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : String(Math.round(n));
+
+  $("kpis").innerHTML = [
+    ["Boss", bossName, ""],
+    ["總把數", fights.length + " 把", "blue"],
+    ["最久一把", fmtTime(longest.endTime - longest.startTime), "amber"],
+    ["最好進度", kills.length ? "已擊殺" :
+      "王剩 " + (bestPct.bossPercentage ?? "?") + "%", kills.length ? "green" : "amber"]
+  ].map(([t, v, c]) =>
+    `<div class="kpi"><div class="t">${esc(t)}</div><div class="v ${c}">${esc(v)}</div></div>`
+  ).join("");
+
+  const cards = [];
+  const card = (q, a, body) => cards.push({ q, a, body });
+  const calib = '<p class="note">※ 機制專屬判定需要用實際 log 校準技能名稱／ID，數字請對照 Warcraft Logs 原頁驗證。</p>';
+
+  card("這次開荒打到哪裡？",
+    `共 ${fights.length} 把，最久打到 ${fmtTime(longest.endTime - longest.startTime)}`,
+    tableHtml(fights.map(f => [
+      "第 " + f.id + " 把",
+      fmtTime(f.endTime - f.startTime),
+      f.kill ? "擊殺" : "王剩 " + (f.bossPercentage ?? "?") + "%",
+      "階段 " + (f.lastPhase ?? "-")
+    ]), ["把數", "時長", "進度", "最後階段"]));
+
+  card("誰最常先倒？原因是什麼？",
+    deathCount.size ? "死亡最多：" + topN(deathCount, 1)[0][0] : "無死亡記錄",
+    tableHtml(topN(deathCount, 10).map(([n, c]) => [n, c + " 次"]), ["玩家", "死亡次數"]) + calib);
+
+  card("誰最常吃到技能？",
+    abilityTaken.size ? "承傷最高技能：" + topN(abilityTaken, 1)[0][0] : "無承傷數據",
+    tableHtml(topN(abilityTaken, 10).map(([n, c]) => [n, fmtNum(c)]), ["技能", "總承傷"]) + calib);
+
+  card("進度卡在哪個階段？",
+    "最久一把停在階段 " + (longest.lastPhase ?? "-"),
+    tableHtml(fights.map(f => ["第 " + f.id + " 把", "階段 " + (f.lastPhase ?? "-"),
+      fmtTime(f.endTime - f.startTime)]), ["把數", "最後階段", "時長"]));
+
+  card("打到最後還差多少傷害？",
+    kills.length ? "已擊殺" : "最好一把，王剩 " + (bestPct.bossPercentage ?? "?") + "%",
+    "<p>最好進度係第 " + bestPct.id + " 把（" +
+    fmtTime(bestPct.endTime - bestPct.startTime) + "）。" +
+    (kills.length ? "已完成擊殺。" : "距離擊殺仲差 " + (bestPct.bossPercentage ?? "?") + "% 血量。") + "</p>");
+
+  card("M8 專屬：開場分傷人數夠嗎？",
+    "待校準（需要分傷技能 ID）",
+    "<p>呢張卡會檢查開場第二次分傷每把有幾多人入圈。需要先用實際 log 確認分傷技能嘅 gameID，寫入規則後自動判定每把係咪夠 8 人。</p>" + calib);
+
+  card("M8 專屬：第二輪搬蛋交齊了嗎？",
+    "待校準（需要搬蛋相關技能／光環 ID）",
+    "<p>呢張卡會逐把檢查八顆蛋係咪交齊、邊把邊個環節出錯。需要校準蛋嘅拾取／交付事件 ID。</p>" + calib);
+
+  card("M8 專屬：P2 拉線速度如何？",
+    "待校準（需要射線技能 ID）",
+    "<p>呢張卡會量度 P2 六條線由出現到拉完嘅時間，目標 1 秒內。需要校準射線技能 ID 同坦克擋線判定。</p>" + calib);
+
+  $("cards").innerHTML =
+    `<div class="sub">${cards.length} 個重點 · 點選標題看詳情</div>` +
+    cards.map((c, i) =>
+      `<details${i === 0 ? " open" : ""}><summary>` +
+      `<span class="no">${String(i + 1).padStart(2, "0")}</span>` +
+      `<span class="q">${esc(c.q)}</span>` +
+      `<span class="a">${esc(c.a)}</span></summary>` +
+      `<div class="body">${c.body}</div></details>`
+    ).join("");
+
+  $("result").classList.remove("hidden");
+}
+</script>
+</body>
+</html>
