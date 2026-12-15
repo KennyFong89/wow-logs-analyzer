@@ -203,6 +203,21 @@ query($code:String!, $fightIDs:[Int]!, $dataType:TableDataType!){
   }
 }`;
 
+
+// ---------- M8 烏拉特克（Ula'tek）技能 ID 校準 ----------
+// 來源：公開 report cM29amAxQ3zd7Rjb 頁面實際 ability ID（2026-12-15 核實）。
+// 機制歸類按技能名／時序推斷，頁面無官方標籤，使用時請對照原 log。
+const M8_RULES = {
+  boss: "Ula'tek",
+  soak:      { label: "開場分傷 Mother's Wrath", castIDs: [1298367], damageIDs: [1298369, 1301122], target: 8 },
+  eggs:      { label: "搬蛋 Toxic Womb / Toxic Incubation", castIDs: [1303620, 1299759],
+               debuffIDs: [1312150, 1307617, 1301268, 1300312], target: 8 },
+  beam:      { label: "拉線 Spectral Coils / Soul Constrictor", castIDs: [1299010, 1308927],
+               damageIDs: [1287265], debuffIDs: [1300685], targetSeconds: 1 },
+  waves:     { label: "波 Caustic Waves", damageIDs: [1292403], castIDs: [1298570, 1292211, 1319282, 1311807] },
+  heart:     { label: "心臟 Venomous Heart", castIDs: [1299526] }
+};
+
 // ---------- 工具 ----------
 const fmtTime = ms => {
   const s = Math.round(ms / 1000);
@@ -329,16 +344,19 @@ function render(report, fights, deathsTable, takenTable){
     (kills.length ? "已完成擊殺。" : "距離擊殺仲差 " + (bestPct.bossPercentage ?? "?") + "% 血量。") + "</p>");
 
   card("M8 專屬：開場分傷人數夠嗎？",
-    "待校準（需要分傷技能 ID）",
-    "<p>呢張卡會檢查開場第二次分傷每把有幾多人入圈。需要先用實際 log 確認分傷技能嘅 gameID，寫入規則後自動判定每把係咪夠 8 人。</p>" + calib);
+    "已校準技能 ID，目標至少 " + M8_RULES.soak.target + " 人",
+    "<p>分傷技能 " + esc(M8_RULES.soak.label) + "（施放 ID " + M8_RULES.soak.castIDs.join(", ") +
+    "；承傷 ID " + M8_RULES.soak.damageIDs.join(", ") + "）。逐把入圈人數判定需要事件級數據，下一版接 events 查詢後自動計算；而家先顯示校準 ID 供核對。</p>" + calib);
 
   card("M8 專屬：第二輪搬蛋交齊了嗎？",
-    "待校準（需要搬蛋相關技能／光環 ID）",
-    "<p>呢張卡會逐把檢查八顆蛋係咪交齊、邊把邊個環節出錯。需要校準蛋嘅拾取／交付事件 ID。</p>" + calib);
+    "已校準技能 ID，目標八顆都要交",
+    "<p>搬蛋相關：" + esc(M8_RULES.eggs.label) + "（施放 ID " + M8_RULES.eggs.castIDs.join(", ") +
+    "；debuff ID " + M8_RULES.eggs.debuffIDs.join(", ") + "）。逐把交蛋判定需要事件級數據，下一版接 events 後自動計算。</p>" + calib);
 
   card("M8 專屬：P2 拉線速度如何？",
-    "待校準（需要射線技能 ID）",
-    "<p>呢張卡會量度 P2 六條線由出現到拉完嘅時間，目標 1 秒內。需要校準射線技能 ID 同坦克擋線判定。</p>" + calib);
+    "已校準技能 ID，目標 1 秒內拉完",
+    "<p>拉線相關：" + esc(M8_RULES.beam.label) + "（施放 ID " + M8_RULES.beam.castIDs.join(", ") +
+    "；承傷 ID " + M8_RULES.beam.damageIDs.join(", ") + "）。拉線耗時量度需要事件級數據，下一版接 events 後自動計算。</p>" + calib);
 
   $("cards").innerHTML =
     `<div class="sub">${cards.length} 個重點 · 點選標題看詳情</div>` +
