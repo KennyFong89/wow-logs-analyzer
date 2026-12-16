@@ -227,6 +227,99 @@ query($code:String!, $fightIDs:[Int]!, $dataType:TableDataType!){
   }
 }`;
 
+// 事件級查詢：只攞 M8 校準技能嘅事件，用 filterExpression 篩 ability ID，
+// 分頁用 nextPageTimestamp 做下一頁 startTime。攞唔到唔影響其他分析。
+const Q_EVENTS = `
+query($code:String!, $fightIDs:[Int]!, $startTime:Float!, $endTime:Float!, $filter:String!){
+  reportData{
+    report(code:$code){
+      events(dataType:All, fightIDs:$fightIDs, startTime:$startTime,
+             endTime:$endTime, filterExpression:$filter, limit:10000){
+        data
+        nextPageTimestamp
+      }
+    }
+  }
+}`;
+async function fetchM8Events(code, fight){
+  const ids = [...new Set([
+    ...M8_RULES.soak.castIDs, ...M8_RULES.soak.damageIDs,
+    ...M8_RULES.eggs.castIDs, ...M8_RULES.eggs.debuffIDs,
+    ...M8_RULES.beam.castIDs, ...M8_RULES.beam.damageIDs, ...M8_RULES.beam.debuffIDs
+  ])];
+  const filter = "ability.id IN (" + ids.join(",") + ")";
+  const events = [];
+  let start = fight.startTime;
+  for (let page = 0; page < 5; page++) {
+    const data = await gql(Q_EVENTS, {
+      code, fightIDs: [fight.id], startTime: start,
+      endTime: fight.endTime, filter
+    });
+    const paginator = data.reportData.report.events;
+    const rows = (paginator && paginator.data) || [];
+    events.push(...rows);
+    const next = paginator && paginator.nextPageTimestamp;
+    if (!next || next <= start) break;
+    start = next;
+  }
+  return events;
+}
+
+// 將事件按時間聚類（同一波機制嘅事件時間接近），回傳每波嘅時間同受影響玩家
+function clusterEvents(events, gapMs){
+  const sorted = [...events].sort((a, b) => a.timestamp - b.timestamp);
+  const clusters = [];
+  for (const e of sorted) {
+    const last = clusters[clusters.length - 1];
+    if (last && e.timestamp - last.end <= gapMs) {
+      last.end = e.timestamp; last.events.push(e);
+    } else {
+      clusters.push({ start: e.timestamp, end: e.timestamp, events: [e] });
+    }
+  }
+  return clusters;
+}
+function analyzeM8Fight(fight, events, actorName){
+  const rel = ts => fmtTime(ts - fight.startTime);
+  const inIds = (e, ids) => ids.includes(e.abilityGameID);
+  // 分傷：Mother's Wrath 承傷事件聚類，每波數唔同玩家人數
+  const soakHits = events.filter(e => inIds(e, M8_RULES.soak.damageIDs) && e.targetID > 0);
+  const soak = clusterEvents(soakHits, 3000).map(c => {
+    const players = [...new Set(c.events.map(e => e.targetID))];
+    return { at: rel(c.start), count: players.length,
+             names: players.map(actorName),
+             ok: players.length >= M8_RULES.soak.target };
+  });
+  // 搬蛋：每波 Toxic 施放之後 15 秒內，Rancid Yolk 上身嘅唔同玩家數（約略交蛋人數）
+  const eggCasts = events.filter(e => inIds(e, M8_RULES.eggs.castIDs) && e.type === "cast");
+  const yolk = events.filter(e => e.abilityGameID === 1312150 &&
+    (e.type === "applydebuff" || e.type === "applydebuffstack"));
+  const eggs = clusterEvents(eggCasts, 5000).map(c => {
+    const players = [...new Set(yolk
+      .filter(e => e.timestamp >= c.start - 2000 && e.timestamp <= c.start + 15000)
+      .map(e => e.targetID))];
+    return { at: rel(c.start), count: players.length,
+             names: players.map(actorName),
+             ok: players.length >= M8_RULES.eggs.target };
+  });
+  // 拉線：Soul Constrictor 上身到消失嘅時長（每名玩家），取每波最耐
+  const applyAt = new Map(), beamDurations = [];
+  for (const e of [...events].sort((a, b) => a.timestamp - b.timestamp)) {
+    if (!inIds(e, M8_RULES.beam.debuffIDs)) continue;
+    if (e.type === "applydebuff" || e.type === "applydebuffstack") {
+      if (!applyAt.has(e.targetID)) applyAt.set(e.targetID, e.timestamp);
+    } else if (e.type === "removedebuff" && applyAt.has(e.targetID)) {
+      beamDurations.push({ name: actorName(e.targetID),
+        seconds: (e.timestamp - applyAt.get(e.targetID)) / 1000,
+        at: rel(applyAt.get(e.targetID)) });
+      applyAt.delete(e.targetID);
+    }
+  }
+  beamDurations.sort((a, b) => b.seconds - a.seconds);
+  return { fight, soak, eggs, beam: beamDurations.slice(0, 10),
+           beamCount: beamDurations.length };
+}
+
 
 // ---------- M8 烏拉特克（Ula'tek）技能 ID 校準 ----------
 // 來源：公開 report cM29amAxQ3zd7Rjb 頁面實際 ability ID（2026-12-15 核實）。
@@ -294,10 +387,30 @@ $("run").onclick = async () => {
     const tableOf = r => r.status === "fulfilled"
       ? r.value.reportData.report.table : null;
 
+    // M8 事件級判定：有 Ula'tek 先攞 events，失敗就退回校準 ID 卡，唔阻其他分析
+    let m8Analysis = null;
+    const ulatekFights = fights.filter(f => f.name === M8_RULES.boss);
+    if (ulatekFights.length) {
+      setStatus("攞緊 M8 事件級數據逐把判定（" + ulatekFights.length + " 把）…");
+      try {
+        const actorName = id => {
+          const a = ((report.masterData && report.masterData.actors) || [])
+            .find(x => x.id === id);
+          return a ? a.name : "#" + id;
+        };
+        m8Analysis = [];
+        for (const f of ulatekFights) {
+          m8Analysis.push(analyzeM8Fight(f, await fetchM8Events(code, f), actorName));
+        }
+      } catch (e) {
+        m8Analysis = null;
+      }
+    }
+
     render(report, fights,
       deathsData.reportData.report.table,
       takenData.reportData.report.table,
-      tableOf(optional[0]), tableOf(optional[1]));
+      tableOf(optional[0]), tableOf(optional[1]), m8Analysis);
     setStatus("分析完成：" + report.title);
   } catch (e) {
     setStatus(e.message, true);
@@ -346,7 +459,7 @@ function sumByName(table){
 }
 
 // ---------- 分析與呈現 ----------
-function render(report, fights, deathsTable, takenTable, damageTable, healingTable){
+function render(report, fights, deathsTable, takenTable, damageTable, healingTable, m8Analysis){
   const kills = fights.filter(f => f.kill);
   const longest = fights.reduce((a, b) =>
     (b.endTime - b.startTime) > (a.endTime - a.startTime) ? b : a);
@@ -413,6 +526,11 @@ function render(report, fights, deathsTable, takenTable, damageTable, healingTab
     "",
     "每把：" + fights.map(f => "第" + f.id + "把 " + f.name + " " + fmtTime(f.endTime - f.startTime) +
       " " + (f.kill ? "擊殺" : "王剩" + (f.bossPercentage ?? "?") + "%")).join("；"),
+    ...(m8Analysis ? m8Analysis.flatMap(a => [
+      "M8 第" + a.fight.id + "把分傷：" + (a.soak.map(s => s.at + " " + s.count + "人" + (s.ok ? "✓" : "✗")).join("、") || "無事件"),
+      "M8 第" + a.fight.id + "把搬蛋：" + (a.eggs.map(s => s.at + " " + s.count + "人" + (s.ok ? "✓" : "✗")).join("、") || "無事件"),
+      "M8 第" + a.fight.id + "把拉線最耐：" + (a.beam.length ? a.beam[0].name + " " + a.beam[0].seconds.toFixed(1) + "秒" : "無完整事件")
+    ]) : []),
     "",
     "※ 機制歸類按已校準技能 ID 推斷，請對照 Warcraft Logs 原頁驗證。"
   ];
@@ -474,20 +592,40 @@ function render(report, fights, deathsTable, takenTable, damageTable, healingTab
       ? tableHtml(perSecond(healingBy).map(r => [r[0], r[2]]), ["玩家", "約略 HPS"]) : "") +
     '<p class="note">※ 約略值＝總量÷所選把數總時長，未扣死亡／離場時間，唔同 Warcraft Logs 官方 DPS。</p>');
 
-  if (hasUlatek) card("M8 專屬：開場分傷人數夠嗎？",
-    "已校準技能 ID，目標至少 " + M8_RULES.soak.target + " 人",
-    "<p>分傷技能 " + esc(M8_RULES.soak.label) + "（施放 ID " + M8_RULES.soak.castIDs.join(", ") +
-    "；承傷 ID " + M8_RULES.soak.damageIDs.join(", ") + "）。逐把入圈人數判定需要事件級數據，下一版接 events 查詢後自動計算；而家先顯示校準 ID 供核對。</p>" + calib);
-
-  if (hasUlatek) card("M8 專屬：第二輪搬蛋交齊了嗎？",
-    "已校準技能 ID，目標八顆都要交",
-    "<p>搬蛋相關：" + esc(M8_RULES.eggs.label) + "（施放 ID " + M8_RULES.eggs.castIDs.join(", ") +
-    "；debuff ID " + M8_RULES.eggs.debuffIDs.join(", ") + "）。逐把交蛋判定需要事件級數據，下一版接 events 後自動計算。</p>" + calib);
-
-  if (hasUlatek) card("M8 專屬：P2 拉線速度如何？",
-    "已校準技能 ID，目標 1 秒內拉完",
-    "<p>拉線相關：" + esc(M8_RULES.beam.label) + "（施放 ID " + M8_RULES.beam.castIDs.join(", ") +
-    "；承傷 ID " + M8_RULES.beam.damageIDs.join(", ") + "）。拉線耗時量度需要事件級數據，下一版接 events 後自動計算。</p>" + calib);
+  const m8Note = '<p class="note">※ 事件級判定按已校準技能 ID 同時間聚類推斷（分傷承傷人數／Rancid Yolk 上身人數／Soul Constrictor 持續時間），請對照原 log 驗證；開場分傷係 Mother\'s Wrath 定蛋圈仍待確認。</p>';
+  if (hasUlatek && m8Analysis) {
+    const soakRows = [], eggRows = [], beamRows = [];
+    for (const a of m8Analysis) {
+      for (const s of a.soak) soakRows.push(["第 " + a.fight.id + " 把 " + s.at,
+        s.count + " 人" + (s.ok ? " ✓" : " ✗ 未夠 " + M8_RULES.soak.target), s.names.join("、")]);
+      for (const s of a.eggs) eggRows.push(["第 " + a.fight.id + " 把 " + s.at,
+        s.count + " 人" + (s.ok ? " ✓" : " ✗ 未夠 " + M8_RULES.eggs.target), s.names.join("、")]);
+      for (const b of a.beam) beamRows.push(["第 " + a.fight.id + " 把 " + b.at,
+        b.name, b.seconds.toFixed(1) + " 秒" + (b.seconds <= M8_RULES.beam.targetSeconds ? " ✓" : " ✗")]);
+    }
+    const soakBad = soakRows.filter(r => r[1].includes("✗")).length;
+    const eggBad = eggRows.filter(r => r[1].includes("✗")).length;
+    card("M8 專屬：開場分傷人數夠嗎？",
+      soakRows.length ? soakRows.length + " 波分傷，" + (soakBad ? soakBad + " 波未夠人" : "全部夠人")
+                      : "events 入面搵唔到 Mother's Wrath 承傷事件",
+      tableHtml(soakRows, ["把數／時間", "入圈人數", "玩家"]) + m8Note);
+    card("M8 專屬：搬蛋交齊了嗎？",
+      eggRows.length ? eggRows.length + " 波搬蛋，" + (eggBad ? eggBad + " 波未夠八人" : "全部夠八人")
+                     : "events 入面搵唔到搬蛋施放事件",
+      tableHtml(eggRows, ["把數／時間", "上蛋人數（約略）", "玩家"]) + m8Note);
+    const beamMax = Math.max(0, ...m8Analysis.flatMap(a => a.beam.map(b => b.seconds)));
+    card("M8 專屬：P2 拉線速度如何？",
+      beamRows.length ? "最耐 " + beamMax.toFixed(1) + " 秒（目標 1 秒內）"
+                      : "events 入面搵唔到 Soul Constrictor 完整上落事件",
+      tableHtml(beamRows, ["把數／時間", "玩家", "拉線耗時"]) + m8Note);
+  } else if (hasUlatek) {
+    card("M8 專屬：逐把判定",
+      "事件級數據攞唔到，顯示校準 ID",
+      "<p>分傷 " + esc(M8_RULES.soak.label) + "（承傷 ID " + M8_RULES.soak.damageIDs.join(", ") +
+      "）；搬蛋 " + esc(M8_RULES.eggs.label) + "（debuff ID " + M8_RULES.eggs.debuffIDs.join(", ") +
+      "）；拉線 " + esc(M8_RULES.beam.label) + "（debuff ID " + M8_RULES.beam.debuffIDs.join(", ") +
+      "）。今次 events 查詢失敗，重新分析再試。</p>" + calib);
+  }
 
   $("cards").innerHTML =
     `<div class="sub">${cards.length} 個重點 · 點選標題看詳情</div>` +
